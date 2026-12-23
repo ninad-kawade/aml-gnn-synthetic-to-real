@@ -14,7 +14,7 @@ import sys
 
 def xgboost_only() -> None:
     """Call at the top of XGBoost scripts."""
-    if "torch" in sys.modules:
+    if sys.modules.get("torch") is not None:
         raise RuntimeError(
             "torch is already imported. XGBoost + PyTorch in one process crashes "
             "on this machine. Run XGBoost in its own script (see src/runtime.py)."
@@ -24,7 +24,7 @@ def xgboost_only() -> None:
 
 def torch_only() -> None:
     """Call at the top of GNN scripts."""
-    if "xgboost" in sys.modules:
+    if sys.modules.get("xgboost") is not None:
         raise RuntimeError(
             "xgboost is already imported. XGBoost + PyTorch in one process crashes "
             "on this machine. Run the GNN in its own script (see src/runtime.py)."
