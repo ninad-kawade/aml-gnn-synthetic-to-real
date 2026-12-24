@@ -73,12 +73,17 @@ def main() -> None:
     ap.add_argument("--dataset", default="HI-Small")
     ap.add_argument("--experiment", default="exp1_best_model")
     ap.add_argument("--split", default="ibm_time")
+    ap.add_argument("--ibm_eval_only", action="store_true",
+                    help="GNNs: score only the edges IBM's own evaluation scored (reproduces its logged F1). "
+                         "Default: every test row, the same rows as XGBoost.")
     args = ap.parse_args()
 
     edges = edge_table(args.dataset)
     seg_rows, day_rows, share_rows = [], [], []
     for meta, pred in load_predictions(args.experiment, args.dataset, args.split):
         test = attach(pred, edges).query("part == 'test'")
+        if args.ibm_eval_only:
+            test = test[test["ibm_eval"]]
         model, seed, thr = meta["model"], meta["seed"], meta["threshold"]
         seg_rows += segment_rows(test, thr, model, seed)
         share_rows.append({"model": model, "seed": seed, **tp_shares(test, thr)})
@@ -113,6 +118,8 @@ def main() -> None:
     t_gap = mean_std(gap.reset_index(), ["model"], list(gap.columns))
 
     md = [f"# Core vs tail days: {args.dataset} ({args.experiment}, {args.split})", "",
+          ("Rows: only edges IBM's own evaluation scored (--ibm_eval_only)." if args.ibm_eval_only
+           else "Rows: every test transaction, same rows for every model."), "",
           "Threshold chosen on validation for each run; mean ± std over seeds. Percent except pr_auc_lift (× chance).", "",
           "## By segment", "", t_seg.to_markdown(index=False), "",
           "## Inflation: all-test minus core-days (points)", "", t_gap.to_markdown(index=False), "",

@@ -44,10 +44,26 @@ Apply our patch first (PyG >= 2.6 needs `AddEgoIds.forward`, else `--ego` crashe
 git -C external/Multi-GNN apply ../../patches/multignn-addegoids-forward.patch
 ```
 
+To also save per-transaction scores (needed for core/tail days, pattern types, unseen accounts),
+apply the second patch and add `--save_preds <folder>`:
+
+```bash
+git -C external/Multi-GNN apply ../../patches/multignn-save-predictions.patch
+../../.venv/bin/python main.py --data Small_HI --model gin --testing --save_preds ../../outputs/predictions
+```
+
+It writes `<folder>/exp1_best_model/HI-Small/ibm_time/<GIN|PNA|Multi-GIN|Multi-PNA>__seed<k>.parquet`
+(+ `.json`) in the same format as XGBoost (`src/eval/predictions.py`), each time validation F1 reaches a
+new best. IBM's evaluation skips seed edges the neighbour sampler left out; the patch scores those in a
+second pass and marks them `ibm_eval = False`, so the logged F1 is unchanged and every row has a score.
+Then: `python -m experiments.exp1_best_model.eval_core_tail` (add `--ibm_eval_only` for IBM's row set).
+Checked on Tiny_HI (GIN and Multi-GIN, incl. `--num_neighs 2 2` to force skipped edges): F1 recomputed
+from the file equals the logged F1 exactly; labels and days match the dataset.
+
 Fast CPU check of all four models (about 6 minutes): `python -m src.data.make_tiny_multignn`, then `--data Tiny_HI --n_epochs 3`.
 
 Known quirks:
-- Don't pass `--num_neighs` on the command line: IBM's parser reads it as text and the sampler crashes. The default `[100, 100]` works.
+- `--num_neighs` on the command line crashes IBM's code (read as text); the save-predictions patch fixes it (`type=int`). The default `[100, 100]` works either way.
 - `--testing` turns off wandb logging (no account needed).
 - Full runs are slow on this CPU; use a Kaggle/Colab GPU for them.
 - Plain GIN/PNA (no `--ego`) have all-zero node features after normalisation and start slowly: on Tiny_HI, PNA scores F1 0 for epochs 2-5 and only learns from epoch ~7. F1 0 after a few epochs on HI-Small is expected; judge them after the full 100 epochs.

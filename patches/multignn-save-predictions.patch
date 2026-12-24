@@ -1,0 +1,408 @@
+diff --git a/pred_io.py b/pred_io.py
+new file mode 100644
+index 0000000..111a51a
+--- /dev/null
++++ b/pred_io.py
+@@ -0,0 +1,89 @@
++"""Save per-transaction GNN scores in the project's prediction format.
++
++Same layout and columns as src/eval/predictions.py in the main repo, so XGBoost
++and GNN runs are sliced by one evaluation code path (core/tail days, pattern
++type, unseen accounts, past-only scoring):
++
++    <root>/<experiment>/<dataset>/<split>/<model>__seed<k>.parquet  (+ .json)
++
++Columns:
++    edge_id    int64    row position in formatted_transactions.csv. For the full
++                        IBM datasets this equals edge_id in data/processed/ibm/
++                        (checked on HI-Small: labels, amounts and days match).
++    part       string   "val" or "test"
++    score      float32  softmax probability of laundering
++    y          int8     label (cross-checked against the dataset at evaluation)
++    day        int16    IBM's day number (cross-checked against the dataset)
++    ibm_eval   bool     True if IBM's evaluation scored this edge. IBM only scores
++                        seed edges that the neighbour sampler happened to include;
++                        the logged F1 uses exactly these. The others are scored by
++                        a second pass with the edge added (IBM's own Small_J/Q logic).
++
++Written whenever validation F1 reaches a new best (first best epoch wins), so the
++file always holds the epoch whose test F1 one reports.
++"""
++import json
++import os
++import re
++import subprocess
++
++import numpy as np
++import pandas as pd
++
++DATASET_NAMES = {"Small_HI": "HI-Small", "Small_LI": "LI-Small",
++                 "Medium_HI": "HI-Medium", "Medium_LI": "LI-Medium"}
++PATCH_VERSION = "save-predictions-v1"
++
++
++def run_name(args) -> str:
++    if args.run_name:
++        return args.run_name
++    base = args.model.upper()
++    if args.emlps and args.reverse_mp and args.ego and args.ports:
++        return f"Multi-{base}"
++    flags = [f for f in ("emlps", "reverse_mp", "ego", "ports", "tds") if getattr(args, f)]
++    return "+".join([base] + flags)
++
++
++def _ibm_commit() -> str:
++    try:
++        return subprocess.run(["git", "rev-parse", "--short", "HEAD"], capture_output=True,
++                              text=True, cwd=os.path.dirname(os.path.abspath(__file__))).stdout.strip()
++    except OSError:
++        return ""
++
++
++def save(args, parts: dict, epoch: int, val_f1: float, te_f1: float) -> str:
++    """parts: {"val": dict(edge_id, y, score, day, ibm_eval), "test": ...}, numpy arrays."""
++    dataset = DATASET_NAMES.get(args.data, args.data)
++    model = run_name(args)
++    out = os.path.join(args.save_preds, args.experiment, dataset, "ibm_time")
++    os.makedirs(out, exist_ok=True)
++    stem = os.path.join(out, f"{re.sub(r'[^A-Za-z0-9+._-]', '_', model)}__seed{args.seed}")
++
++    frames, coverage = [], {}
++    for part, d in parts.items():
++        frames.append(pd.DataFrame({
++            "edge_id": d["edge_id"].astype(np.int64), "part": part,
++            "score": d["score"].astype(np.float32), "y": d["y"].astype(np.int8),
++            "day": d["day"].astype(np.int16), "ibm_eval": d["ibm_eval"].astype(bool)}))
++        coverage[part] = {"seeds": int(d["n_seeds"]), "scored": int(len(d["edge_id"])),
++                          "ibm_eval": int(d["ibm_eval"].sum())}
++    df = pd.concat(frames, ignore_index=True)
++    if df.duplicated(["part", "edge_id"]).any():
++        raise RuntimeError("an edge was scored twice: seed-edge bookkeeping is wrong")
++
++    meta = {"experiment": args.experiment, "dataset": dataset, "split": "ibm_time", "model": model,
++            "seed": args.seed, "threshold": 0.5,  # IBM predicts with argmax over 2 classes
++            "git_commit": f"IBM/Multi-GNN@{_ibm_commit()}+{PATCH_VERSION}",
++            "best_epoch": epoch + 1, "val_f1_ibm": float(val_f1), "test_f1_ibm": float(te_f1),
++            "coverage": coverage, "n_epochs": args.n_epochs, "batch_size": args.batch_size,
++            "num_neighs": [int(n) for n in args.num_neighs],
++            "flags": {f: bool(getattr(args, f)) for f in ("emlps", "reverse_mp", "ego", "ports", "tds")}}
++    # write to temp files first so a run killed mid-write never leaves a broken pair
++    df.to_parquet(stem + ".parquet.tmp", index=False)
++    with open(stem + ".json.tmp", "w") as f:
++        json.dump(meta, f, indent=2)
++    os.replace(stem + ".parquet.tmp", stem + ".parquet")
++    os.replace(stem + ".json.tmp", stem + ".json")
++    return stem + ".parquet"
+diff --git a/train_util.py b/train_util.py
+index 73d7caf..71e56df 100644
+--- a/train_util.py
++++ b/train_util.py
+@@ -95,99 +95,126 @@ def get_loaders(tr_data, val_data, te_data, tr_inds, val_inds, te_inds, transfor
+         
+     return tr_loader, val_loader, te_loader
+ 
+-@torch.no_grad()
+-def evaluate_homo(loader, inds, model, data, device, args):
+-    '''Evaluates the model performane for homogenous graph data.'''
+-    preds = []
+-    ground_truths = []
+-    for batch in tqdm.tqdm(loader, disable=not args.tqdm):
+-        #select the seed edges from which the batch was created
+-        inds = inds.detach().cpu()
+-        batch_edge_inds = inds[batch.input_id.detach().cpu()]
+-        batch_edge_ids = loader.data.edge_attr.detach().cpu()[batch_edge_inds, 0]
+-        mask = torch.isin(batch.edge_attr[:, 0].detach().cpu(), batch_edge_ids)
+-
+-        #add the seed edges that have not been sampled to the batch
+-        missing = ~torch.isin(batch_edge_ids, batch.edge_attr[:, 0].detach().cpu())
+-
+-        if missing.sum() != 0 and (args.data == 'Small_J' or args.data == 'Small_Q'):
+-            missing_ids = batch_edge_ids[missing].int()
+-            n_ids = batch.n_id
+-            add_edge_index = data.edge_index[:, missing_ids].detach().clone()
+-            node_mapping = {value.item(): idx for idx, value in enumerate(n_ids)}
+-            add_edge_index = torch.tensor([[node_mapping[val.item()] for val in row] for row in add_edge_index])
+-            add_edge_attr = data.edge_attr[missing_ids, :].detach().clone()
+-            add_y = data.y[missing_ids].detach().clone()
+-        
+-            batch.edge_index = torch.cat((batch.edge_index, add_edge_index), 1)
+-            batch.edge_attr = torch.cat((batch.edge_attr, add_edge_attr), 0)
+-            batch.y = torch.cat((batch.y, add_y), 0)
+-
+-            mask = torch.cat((mask, torch.ones(add_y.shape[0], dtype=torch.bool)))
+-
+-        #remove the unique edge id from the edge features, as it's no longer needed
+-        batch.edge_attr = batch.edge_attr[:, 1:]
+-        
+-        with torch.no_grad():
+-            batch.to(device)
+-            out = model(batch.x, batch.edge_index, batch.edge_attr)
+-            out = out[mask]
+-            pred = out.argmax(dim=-1)
+-            preds.append(pred)
+-            ground_truths.append(batch.y[mask])
+-    pred = torch.cat(preds, dim=0).cpu().numpy()
+-    ground_truth = torch.cat(ground_truths, dim=0).cpu().numpy()
+-    f1 = f1_score(ground_truth, pred)
++def _add_seed_edges(batch, data, missing_ids, hetero):
++    '''Add seed edges the sampler left out to (a copy of) the batch; returns how many edges the
++    batch had before. Same idea as IBM's Small_J/Q branch, vectorised; with reverse MP the
++    reverse edge is added too, as it would be if the edge had been sampled.'''
++    et, rt = ('node', 'to', 'node'), ('node', 'rev_to', 'node')
++    n_id = batch['node'].n_id if hetero else batch.n_id
++    n_nodes = data['node'].x.shape[0] if hetero else data.x.shape[0]
++    local = torch.full((n_nodes,), -1, dtype=torch.long)
++    local[n_id.cpu()] = torch.arange(n_id.shape[0])
++    for t in ([et, rt] if hetero else [None]):
++        store, src = (batch[t], data[t]) if hetero else (batch, data)
++        add_index = local[src.edge_index[:, missing_ids]]
++        if (add_index < 0).any():
++            raise RuntimeError('seed edge endpoint missing from the sampled nodes')
++        if t in (et, None):
++            n_before = store.edge_attr.shape[0]
++        store.edge_index = torch.cat((store.edge_index, add_index.to(store.edge_index.device)), 1)
++        store.edge_attr = torch.cat((store.edge_attr, src.edge_attr[missing_ids, :]), 0)
++        if t in (et, None):
++            store.y = torch.cat((store.y, src.y[missing_ids]), 0)
++    return n_before
+ 
+-    return f1
+ 
+ @torch.no_grad()
+-def evaluate_hetero(loader, inds, model, data, device, args):
+-    '''Evaluates the model performane for heterogenous graph data.'''
+-    preds = []
+-    ground_truths = []
++def _evaluate(loader, inds, model, data, device, args, hetero, collect):
++    '''IBM's evaluation loop for both graph types. With collect=False it does exactly what IBM's
++    evaluate_homo / evaluate_hetero did. With collect=True it also returns, per scored seed edge:
++    graph position, label, laundering probability, and whether IBM's own loop scored it. Seed
++    edges the sampler left out (IBM skips them) get a second forward pass with the edge added,
++    so the logged F1 is unchanged and every seed edge still gets a score.'''
++    et, rt = ('node', 'to', 'node'), ('node', 'rev_to', 'node')
++    edges = (lambda b: b[et]) if hetero else (lambda b: b)
++    ibm_adds = args.data == 'Small_J' or args.data == 'Small_Q'
++    preds, ground_truths = [], []
++    ids_all, y_all, score_all, ibm_all = [], [], [], []
+     for batch in tqdm.tqdm(loader, disable=not args.tqdm):
+         #select the seed edges from which the batch was created
+         inds = inds.detach().cpu()
+-        batch_edge_inds = inds[batch['node', 'to', 'node'].input_id.detach().cpu()]
+-        batch_edge_ids = loader.data['node', 'to', 'node'].edge_attr.detach().cpu()[batch_edge_inds, 0]
+-        mask = torch.isin(batch['node', 'to', 'node'].edge_attr[:, 0].detach().cpu(), batch_edge_ids)
++        batch_edge_inds = inds[edges(batch).input_id.detach().cpu()]
++        batch_edge_ids = edges(loader.data).edge_attr.detach().cpu()[batch_edge_inds, 0]
++        mask = torch.isin(edges(batch).edge_attr[:, 0].detach().cpu(), batch_edge_ids)
+ 
+         #add the seed edges that have not been sampled to the batch
+-        missing = ~torch.isin(batch_edge_ids, batch['node', 'to', 'node'].edge_attr[:, 0].detach().cpu())
++        missing = ~torch.isin(batch_edge_ids, edges(batch).edge_attr[:, 0].detach().cpu())
++
++        extra = None
++        if collect and missing.sum() != 0 and not ibm_adds:
++            extra = (batch.clone(), batch_edge_ids[missing].long())
+ 
+-        if missing.sum() != 0 and (args.data == 'Small_J' or args.data == 'Small_Q'):
++        if missing.sum() != 0 and ibm_adds:
+             missing_ids = batch_edge_ids[missing].int()
+-            n_ids = batch['node'].n_id
+-            add_edge_index = data['node', 'to', 'node'].edge_index[:, missing_ids].detach().clone()
++            n_ids = batch['node'].n_id if hetero else batch.n_id
++            add_edge_index = edges(data).edge_index[:, missing_ids].detach().clone()
+             node_mapping = {value.item(): idx for idx, value in enumerate(n_ids)}
+             add_edge_index = torch.tensor([[node_mapping[val.item()] for val in row] for row in add_edge_index])
+-            add_edge_attr = data['node', 'to', 'node'].edge_attr[missing_ids, :].detach().clone()
+-            add_y = data['node', 'to', 'node'].y[missing_ids].detach().clone()
+-        
+-            batch['node', 'to', 'node'].edge_index = torch.cat((batch['node', 'to', 'node'].edge_index, add_edge_index), 1)
+-            batch['node', 'to', 'node'].edge_attr = torch.cat((batch['node', 'to', 'node'].edge_attr, add_edge_attr), 0)
+-            batch['node', 'to', 'node'].y = torch.cat((batch['node', 'to', 'node'].y, add_y), 0)
++            add_edge_attr = edges(data).edge_attr[missing_ids, :].detach().clone()
++            add_y = edges(data).y[missing_ids].detach().clone()
++
++            edges(batch).edge_index = torch.cat((edges(batch).edge_index, add_edge_index), 1)
++            edges(batch).edge_attr = torch.cat((edges(batch).edge_attr, add_edge_attr), 0)
++            edges(batch).y = torch.cat((edges(batch).y, add_y), 0)
+ 
+             mask = torch.cat((mask, torch.ones(add_y.shape[0], dtype=torch.bool)))
+ 
++        if collect:
++            ids_all.append(edges(batch).edge_attr[mask, 0].detach().cpu().long())
++
+         #remove the unique edge id from the edge features, as it's no longer needed
+-        batch['node', 'to', 'node'].edge_attr = batch['node', 'to', 'node'].edge_attr[:, 1:]
+-        batch['node', 'rev_to', 'node'].edge_attr = batch['node', 'rev_to', 'node'].edge_attr[:, 1:]
+-        
++        edges(batch).edge_attr = edges(batch).edge_attr[:, 1:]
++        if hetero:
++            batch[rt].edge_attr = batch[rt].edge_attr[:, 1:]
++
+         with torch.no_grad():
+             batch.to(device)
+-            out = model(batch.x_dict, batch.edge_index_dict, batch.edge_attr_dict)
+-            out = out[('node', 'to', 'node')]
++            if hetero:
++                out = model(batch.x_dict, batch.edge_index_dict, batch.edge_attr_dict)
++                out = out[et]
++            else:
++                out = model(batch.x, batch.edge_index, batch.edge_attr)
+             out = out[mask]
+             pred = out.argmax(dim=-1)
+             preds.append(pred)
+-            ground_truths.append(batch['node', 'to', 'node'].y[mask])
++            ground_truths.append(edges(batch).y[mask])
++            if collect:
++                y_all.append(edges(batch).y[mask].cpu())
++                score_all.append(torch.softmax(out, dim=-1)[:, 1].cpu())
++                ibm_all.append(torch.ones(out.shape[0], dtype=torch.bool))
++
++            if extra is not None:
++                b2, missing_ids = extra
++                n_before = _add_seed_edges(b2, data, missing_ids, hetero)
++                edges(b2).edge_attr = edges(b2).edge_attr[:, 1:]
++                if hetero:
++                    b2[rt].edge_attr = b2[rt].edge_attr[:, 1:]
++                b2.to(device)
++                if hetero:
++                    out2 = model(b2.x_dict, b2.edge_index_dict, b2.edge_attr_dict)[et]
++                else:
++                    out2 = model(b2.x, b2.edge_index, b2.edge_attr)
++                out2 = out2[n_before:]
++                ids_all.append(missing_ids)
++                y_all.append(edges(b2).y[n_before:].cpu())
++                score_all.append(torch.softmax(out2, dim=-1)[:, 1].cpu())
++                ibm_all.append(torch.zeros(out2.shape[0], dtype=torch.bool))
+     pred = torch.cat(preds, dim=0).cpu().numpy()
+     ground_truth = torch.cat(ground_truths, dim=0).cpu().numpy()
+     f1 = f1_score(ground_truth, pred)
+ 
+-    return f1
++    if not collect:
++        return f1
++    return f1, {'ids': torch.cat(ids_all), 'y': torch.cat(y_all), 'score': torch.cat(score_all),
++                'ibm_eval': torch.cat(ibm_all), 'n_seeds': int(inds.shape[0])}
++
++def evaluate_homo(loader, inds, model, data, device, args, collect=False):
++    '''Evaluates the model performane for homogenous graph data.'''
++    return _evaluate(loader, inds, model, data, device, args, hetero=False, collect=collect)
++
++def evaluate_hetero(loader, inds, model, data, device, args, collect=False):
++    '''Evaluates the model performane for heterogenous graph data.'''
++    return _evaluate(loader, inds, model, data, device, args, hetero=True, collect=collect)
+ 
+ def save_model(model, optimizer, epoch, args, data_config):
+     # Save the model in a dictionary
+diff --git a/training.py b/training.py
+index 797357c..1a89f5d 100644
+--- a/training.py
++++ b/training.py
+@@ -8,10 +8,24 @@ from torch_geometric.nn import to_hetero, summary
+ from torch_geometric.utils import degree
+ import wandb
+ import logging
++import pred_io
++
++
++def _pred_part(res, data, global_ids):
++    '''Per-edge results of one evaluated graph -> numpy arrays for pred_io.save.
++    global_ids maps a position in this graph to the row in formatted_transactions.csv
++    (val graph = train edges then val edges; test graph = all edges, so identity).'''
++    ids = res['ids']
++    ts = data['node', 'to', 'node'].timestamps if isinstance(data, HeteroData) else data.timestamps
++    gid = ids if global_ids is None else global_ids[ids]
++    return {'edge_id': gid.numpy(), 'y': res['y'].numpy(), 'score': res['score'].numpy(),
++            'day': (ts[ids].double() // 86400).long().numpy(), 'ibm_eval': res['ibm_eval'].numpy(),
++            'n_seeds': res['n_seeds']}
+ 
+ def train_homo(tr_loader, val_loader, te_loader, tr_inds, val_inds, te_inds, model, optimizer, loss_fn, args, config, device, val_data, te_data, data_config):
+     #training
+     best_val_f1 = 0
++    best_val_saved = -1.0
+     for epoch in range(config.epochs):
+         total_loss = total_examples = 0
+         preds = []
+@@ -48,14 +62,24 @@ def train_homo(tr_loader, val_loader, te_loader, tr_inds, val_inds, te_inds, mod
+         logging.info(f'Train F1: {f1:.4f}')
+ 
+         #evaluate
+-        val_f1 = evaluate_homo(val_loader, val_inds, model, val_data, device, args)
+-        te_f1 = evaluate_homo(te_loader, te_inds, model, te_data, device, args)
++        if args.save_preds:
++            val_f1, val_res = evaluate_homo(val_loader, val_inds, model, val_data, device, args, collect=True)
++            te_f1, te_res = evaluate_homo(te_loader, te_inds, model, te_data, device, args, collect=True)
++        else:
++            val_f1 = evaluate_homo(val_loader, val_inds, model, val_data, device, args)
++            te_f1 = evaluate_homo(te_loader, te_inds, model, te_data, device, args)
+ 
+         wandb.log({"f1/validation": val_f1}, step=epoch)
+         wandb.log({"f1/test": te_f1}, step=epoch)
+         logging.info(f'Validation F1: {val_f1:.4f}')
+         logging.info(f'Test F1: {te_f1:.4f}')
+ 
++        if args.save_preds and val_f1 > best_val_saved:  # first epoch with the best val F1
++            best_val_saved = val_f1
++            path = pred_io.save(args, {'val': _pred_part(val_res, val_data, torch.cat([tr_inds, val_inds])),
++                                       'test': _pred_part(te_res, te_data, None)}, epoch, val_f1, te_f1)
++            logging.info(f'Saved predictions of epoch {epoch + 1} to {path}')
++
+         if epoch == 0:
+             wandb.log({"best_test_f1": te_f1}, step=epoch)
+         elif val_f1 > best_val_f1:
+@@ -69,6 +93,7 @@ def train_homo(tr_loader, val_loader, te_loader, tr_inds, val_inds, te_inds, mod
+ def train_hetero(tr_loader, val_loader, te_loader, tr_inds, val_inds, te_inds, model, optimizer, loss_fn, args, config, device, val_data, te_data, data_config):
+     #training
+     best_val_f1 = 0
++    best_val_saved = -1.0
+     for epoch in range(config.epochs):
+         total_loss = total_examples = 0
+         preds = []
+@@ -107,14 +132,24 @@ def train_hetero(tr_loader, val_loader, te_loader, tr_inds, val_inds, te_inds, m
+         logging.info(f'Train F1: {f1:.4f}')
+ 
+         #evaluate
+-        val_f1 = evaluate_hetero(val_loader, val_inds, model, val_data, device, args)
+-        te_f1 = evaluate_hetero(te_loader, te_inds, model, te_data, device, args)
++        if args.save_preds:
++            val_f1, val_res = evaluate_hetero(val_loader, val_inds, model, val_data, device, args, collect=True)
++            te_f1, te_res = evaluate_hetero(te_loader, te_inds, model, te_data, device, args, collect=True)
++        else:
++            val_f1 = evaluate_hetero(val_loader, val_inds, model, val_data, device, args)
++            te_f1 = evaluate_hetero(te_loader, te_inds, model, te_data, device, args)
+ 
+         wandb.log({"f1/validation": val_f1}, step=epoch)
+         wandb.log({"f1/test": te_f1}, step=epoch)
+         logging.info(f'Validation F1: {val_f1:.4f}')
+         logging.info(f'Test F1: {te_f1:.4f}')
+ 
++        if args.save_preds and val_f1 > best_val_saved:  # first epoch with the best val F1
++            best_val_saved = val_f1
++            path = pred_io.save(args, {'val': _pred_part(val_res, val_data, torch.cat([tr_inds, val_inds])),
++                                       'test': _pred_part(te_res, te_data, None)}, epoch, val_f1, te_f1)
++            logging.info(f'Saved predictions of epoch {epoch + 1} to {path}')
++
+         if epoch == 0:
+             wandb.log({"best_test_f1": te_f1}, step=epoch)
+         elif val_f1 > best_val_f1:
+diff --git a/util.py b/util.py
+index e1fc8f9..c655f4b 100644
+--- a/util.py
++++ b/util.py
+@@ -33,7 +33,7 @@ def create_parser():
+     #Model parameters
+     parser.add_argument("--batch_size", default=8192, type=int, help="Select the batch size for GNN training")
+     parser.add_argument("--n_epochs", default=100, type=int, help="Select the number of epochs for GNN training")
+-    parser.add_argument('--num_neighs', nargs='+', default=[100,100], help='Pass the number of neighors to be sampled in each hop (descending).')
++    parser.add_argument('--num_neighs', nargs='+', type=int, default=[100,100], help='Pass the number of neighors to be sampled in each hop (descending).')
+ 
+     #Misc
+     parser.add_argument("--seed", default=1, type=int, help="Select the random seed for reproducability")
+@@ -45,6 +45,9 @@ def create_parser():
+     parser.add_argument("--unique_name", action='store_true', help="Unique name under which the model will be stored.")
+     parser.add_argument("--finetune", action='store_true', help="Fine-tune a model. Note that args.unique_name needs to point to the pre-trained model.")
+     parser.add_argument("--inference", action='store_true', help="Load a trained model and only do AML inference with it. args.unique name needs to point to the trained model.")
++    parser.add_argument("--save_preds", default=None, type=str, help="Folder to save per-transaction val/test scores of the best-validation epoch (pred_io.py). Off by default.")
++    parser.add_argument("--experiment", default="exp1_best_model", type=str, help="Experiment name used in the --save_preds folder layout.")
++    parser.add_argument("--run_name", default=None, type=str, help="Model name in saved predictions (default: GIN, PNA, Multi-GIN, Multi-PNA, ...).")
+ 
+     return parser
+ 

@@ -35,13 +35,28 @@ def edge_table(dataset: str) -> pd.DataFrame:
 
 
 def attach(pred: pd.DataFrame, edges: pd.DataFrame) -> pd.DataFrame:
-    """Join predictions to the edge table and check labels and parts agree."""
+    """Join predictions to the edge table and check they line up with the dataset.
+
+    Checks: every edge_id exists; label, day and part agree with the dataset; every
+    row of each predicted part is scored (a model may not skip transactions).
+    Day and label used downstream always come from the dataset, not the file.
+    """
+    pred = pred.rename(columns={"day": "day_pred"})
     m = pred.merge(edges, on="edge_id", how="left", suffixes=("", "_ds"), validate="one_to_one")
     if m["day"].isna().any():
         raise ValueError(f"{m['day'].isna().sum()} predicted edge_ids are not in the dataset")
     if "y" in m and (m["y"] != m["label"]).any():
         raise ValueError("labels in the prediction file differ from the dataset: edge ids misaligned")
+    if "day_pred" in m and (m["day_pred"] != m["day"]).any():
+        raise ValueError("days in the prediction file differ from the dataset: edge ids misaligned")
     if (m["part"] != m["part_ds"]).any():
         raise ValueError("prediction 'part' differs from the IBM time split")
+    for part, n in m["part"].value_counts().items():
+        expected = int((edges["part"] == part).sum())
+        if n != expected:
+            raise ValueError(f"{part}: {n:,} rows scored, the split has {expected:,}. "
+                             "Every row must be scored (GNNs: run with the save-predictions patch)")
+    if "ibm_eval" not in m:  # files saved before the column existed: XGBoost, all rows
+        m["ibm_eval"] = True
     m["segment"] = np.where(m["core_day"], "core", "tail")
-    return m.drop(columns=["part_ds"])
+    return m.drop(columns=["part_ds", "day_pred"], errors="ignore")

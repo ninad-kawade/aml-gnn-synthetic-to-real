@@ -29,7 +29,7 @@ from src.eval.metrics import best_f1_threshold, scores
 from src.eval.predictions import save_predictions
 from src.eval.results import log_result
 from src.features.graph_features import build_features
-from src.splits.time_split import ibm_time_split
+from src.splits.time_split import day_index, ibm_time_split
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / "data" / "processed" / "features"
@@ -38,16 +38,17 @@ GROUPS = ("tx", "acct", "local")
 
 def load_features(dataset: str) -> tuple[dict, np.ndarray, dict[str, np.ndarray]]:
     """Features per split, a mask over test rows marking the core (normal-volume) days,
-    and the edge_id of every row per split (row order = feature cache order)."""
+    and the (edge_id, day) of every row per split (row order = feature cache order)."""
     df = pd.read_parquet(ROOT / "data" / "processed" / "ibm" / f"{dataset}.parquet")
     split = ibm_time_split(df)
     print(f"split days  train {split.train_days}  val {split.val_days}  test {split.test_days}")
     out, edge_ids = {}, {}
+    day = day_index(df["timestamp"])
     for part in ("train", "val", "test"):
         path = CACHE / f"{dataset}_ibmtime_{part}.parquet"
         mask = getattr(split, part)
         y = df.loc[mask, "is_laundering"].to_numpy().astype(int)
-        edge_ids[part] = df.loc[mask, "edge_id"].to_numpy()
+        edge_ids[part] = (df.loc[mask, "edge_id"].to_numpy(), day[mask])
         if path.exists():
             X = pd.read_parquet(path)
         else:
@@ -105,7 +106,8 @@ def main() -> None:
                    notes="quick" if args.quick else "")
         save_predictions("exp1_best_model" + ("_quick" if args.quick else ""), args.dataset,
                          "ibm_time", model_name, seed,
-                         {"val": (edge_ids["val"], yva, p_va), "test": (edge_ids["test"], yte, p_te)},
+                         {"val": (edge_ids["val"][0], yva, p_va, edge_ids["val"][1]),
+                          "test": (edge_ids["test"][0], yte, p_te, edge_ids["test"][1])},
                          threshold=thr, extra={"best_iteration": int(clf.best_iteration),
                                                "features": cols, "quick": args.quick})
         print(f"seed {seed}: test F1 {100 * test['f1']:.2f}  PR-AUC {100 * test['pr_auc']:.2f}  "
