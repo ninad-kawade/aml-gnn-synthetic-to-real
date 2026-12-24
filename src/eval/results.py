@@ -40,8 +40,12 @@ def log_result(experiment: str, dataset: str, model: str, split: str, seed: int,
 
 
 def summary(df: pd.DataFrame | None = None, metrics=("test_f1", "test_pr_auc", "test_core_f1", "test_core_pr_auc")) -> pd.DataFrame:
-    """Mean ± std over seeds, in percent."""
+    """Mean ± std over seeds, in percent.
+
+    Quick smoke tests are left out, and a seed that was rerun counts once (latest row).
+    """
     df = pd.read_csv(RESULTS) if df is None else df
+    df = df[df["notes"].fillna("").ne("quick")].drop_duplicates(KEYS + ["seed"], keep="last")
     metrics = [m for m in metrics if m in df]
     g = df.groupby(KEYS)[metrics]
     out = (100 * g.mean()).round(2).astype(str) + " ± " + (100 * g.std().fillna(0)).round(2).astype(str)
