@@ -1,0 +1,13 @@
+diff --git a/train_util.py b/train_util.py
+index 42062b8..73d7caf 100644
+--- a/train_util.py
++++ b/train_util.py
+@@ -13,7 +13,7 @@ class AddEgoIds(BaseTransform):
+     def __init__(self):
+         pass
+ 
+-    def __call__(self, data: Union[Data, HeteroData]):
++    def forward(self, data: Union[Data, HeteroData]):
+         x = data.x if not isinstance(data, HeteroData) else data['node'].x
+         device = x.device
+         ids = torch.zeros((x.shape[0], 1), device=device)

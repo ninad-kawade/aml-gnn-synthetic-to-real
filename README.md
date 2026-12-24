@@ -38,10 +38,21 @@ mv ../../data/raw/ibm/formatted_transactions.csv ../../data/processed/multignn/S
 ../../.venv/bin/python main.py --data Small_HI --model pna --emlps --reverse_mp --ego --ports --testing
 ```
 
+Apply our patch first (PyG >= 2.6 needs `AddEgoIds.forward`, else `--ego` crashes); the Kaggle notebook does the same edit itself:
+
+```bash
+git -C external/Multi-GNN apply ../../patches/multignn-addegoids-forward.patch
+```
+
+Fast CPU check of all four models (about 6 minutes): `python -m src.data.make_tiny_multignn`, then `--data Tiny_HI --n_epochs 3`.
+
 Known quirks:
 - Don't pass `--num_neighs` on the command line: IBM's parser reads it as text and the sampler crashes. The default `[100, 100]` works.
 - `--testing` turns off wandb logging (no account needed).
 - Full runs are slow on this CPU; use a Kaggle/Colab GPU for them.
+- Plain GIN/PNA (no `--ego`) have all-zero node features after normalisation and start slowly: on Tiny_HI, PNA scores F1 0 for epochs 2-5 and only learns from epoch ~7. F1 0 after a few epochs on HI-Small is expected; judge them after the full 100 epochs.
+- The same `--seed` does not give bit-identical runs (neighbour sampling), so we report mean ± std over seeds.
+- IBM's own `best_test_f1` (wandb) never sets `best_val_f1` at epoch 0. Our notebook picks the best validation epoch itself from the log, so it is not affected.
 
 ## Data (not in git)
 - IBM AML: Kaggle `ealtman2019/ibm-transactions-for-anti-money-laundering-aml` → `data/raw/ibm/`
